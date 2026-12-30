@@ -12,7 +12,6 @@ namespace cli {
 // Parsed command line. Options are held as ordered pairs so that a repeated option
 // keeps its declared order, which is what makes a dimension list reproducible.
 struct Options {
-  std::vector<std::string> positional;
   std::vector<std::pair<std::string, std::string>> values;
   std::vector<std::string> dimensions;
   std::vector<std::string> precedence;

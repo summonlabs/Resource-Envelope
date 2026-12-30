@@ -39,6 +39,12 @@ inline std::string& current_test() {
   return name;
 }
 
+// The one case to run; empty runs them all.
+inline std::string& only_case() {
+  static std::string name;
+  return name;
+}
+
 struct Registration {
   Registration(const char* name, std::function<void()> body) {
     registry().push_back(TestCase{name, std::move(body)});
@@ -53,6 +59,7 @@ inline void report_failure(const char* file, int line, const std::string& messag
 
 inline int run_all() {
   for (TestCase& test : registry()) {
+    if (!only_case().empty() && test.name != only_case()) continue;
     current_test() = test.name;
     const int before = failure_count();
     std::fprintf(stdout, "RUN  %s\n", test.name.c_str());
@@ -110,8 +117,9 @@ inline std::string describe(bool value) { return value ? "true" : "false"; }
 #define RE_CHECK_EQ(actual, expected)                                                          \
   do {                                                                                          \
     ++::testing::check_count();                                                                  \
-    const auto& re_actual = (actual);                                                             \
-    const auto& re_expected = (expected);                                                         \
+    /* copies: the values may live in a temporary that ends with this line */                      \
+    const auto re_actual = (actual);                                                              \
+    const auto re_expected = (expected);                                                          \
     if (!(re_actual == re_expected)) {                                                             \
       ::testing::report_failure(__FILE__, __LINE__,                                                 \
                                std::string(#actual) + " == " + #expected + " (got " +             \

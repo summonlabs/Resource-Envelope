@@ -10,12 +10,6 @@ namespace {
 // Digits of 2^64-1, which is the largest quantity the representation can hold.
 constexpr Nanounits kMaxValue = std::numeric_limits<Nanounits>::max();
 
-Nanounits pow10(unsigned exponent) noexcept {
-  Nanounits value = 1;
-  for (unsigned index = 0; index < exponent; ++index) value *= 10U;
-  return value;
-}
-
 }  // namespace
 
 CheckedQuantity checked_add(Nanounits a, Nanounits b) noexcept {

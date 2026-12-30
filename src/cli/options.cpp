@@ -32,9 +32,6 @@ const std::vector<std::string>& known_options() {
       "precedence",
       "class",
       "accepted-classes",
-      "value",
-      "delta",
-      "observed-at",
       "facility",
       "composition",
       "expected-revision",
@@ -43,7 +40,6 @@ const std::vector<std::string>& known_options() {
       "revision",
       "limit",
       "principal",
-      "principal-generation",
       "source",
       "request-id",
       "require-identity-binding",
@@ -116,14 +112,14 @@ const char* kUsage =
     "  --dimension <kind>            for a request: <kind>:<quantity>[:<principals>[:<class>]]\n"
     "\n"
     "Request options:\n"
-    "  --class <token>              requested compatibility class\n"
+    "  --class <token>              compatibility class of every dimension that names none\n"
     "  --accepted-classes <list>    comma-separated acceptable classes\n"
     "  --facility <id>              facility envelope for conjunctive composition\n"
     "  --composition <mode>         principal-only or conjunctive\n"
     "  --expected-revision <n>      fence the evaluation to one revision\n"
     "  --expected-digest <hex>      fence the evaluation to one digest\n"
     "  --decision <id>              decision identifier\n"
-    "  --principal <token>          principal for usage and observations\n"
+    "  --principal <token>          principal of every dimension that names none\n"
     "\n"
     "Exit codes: 0 success, 1 refused or failed operation, 2 usage error.\n"
     "A refused evaluation is a successful run: it exits 0 and reports its outcome,\n"
@@ -146,7 +142,16 @@ Result<Options> parse_options(const std::vector<std::string>& arguments) {
         if (!is_known(name)) {
           return Status(StatusCode::InvalidArgument, std::string("unrecognised option --") + name);
         }
-        options.values.emplace_back(name, body.substr(equals + 1U));
+        // The same option in either spelling: a dimension that landed among the plain values
+        // would be dropped without a word.
+        const std::string value = body.substr(equals + 1U);
+        if (name == "dimension") {
+          options.dimensions.push_back(value);
+        } else if (name == "precedence") {
+          options.precedence.push_back(value);
+        } else {
+          options.values.emplace_back(name, value);
+        }
         ++index;
         continue;
       }
@@ -172,8 +177,7 @@ Result<Options> parse_options(const std::vector<std::string>& arguments) {
       index += 2U;
       continue;
     }
-    options.positional.push_back(token);
-    ++index;
+    return Status(StatusCode::InvalidArgument, std::string("unexpected argument: ") + token);
   }
   return options;
 }

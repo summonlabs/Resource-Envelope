@@ -17,6 +17,12 @@
 #include "resource_envelope/text.hpp"
 #include "resource_envelope/time.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+// After windows.h, which it needs.
+#include <shellapi.h>
+#endif
+
 namespace resource_envelope {
 namespace cli {
 namespace {
@@ -180,6 +186,9 @@ Result<DimensionRequest> parse_request_dimension(const std::string& text) {
   if (fields.size() >= 3U && !fields[2].empty()) {
     const Result<std::uint64_t> principals = parse_unsigned(fields[2], "requested principal count");
     if (!principals.ok()) return principals.status();
+    if (principals.value() > kMaxRequestPrincipals) {
+      return Status(StatusCode::OutOfRange, "the requested principal count exceeds the permitted range");
+    }
     request.principals = static_cast<std::uint32_t>(principals.value());
   }
   if (fields.size() >= 4U) request.compatibility_class = fields[3];
@@ -551,9 +560,13 @@ Result<EvaluationRequest> build_request(const Options& options) {
     request.accepted_classes.push_back(token);
   }
   for (const std::string& text : options.dimensions) {
-    const Result<DimensionRequest> dimension = parse_request_dimension(text);
+    Result<DimensionRequest> dimension = parse_request_dimension(text);
     if (!dimension.ok()) return dimension.status();
-    request.dimensions.push_back(dimension.value());
+    if (dimension.value().compatibility_class.empty()) {
+      dimension.value().compatibility_class = options.get("class");
+    }
+    if (dimension.value().principal.empty()) dimension.value().principal = options.get("principal");
+    request.dimensions.push_back(std::move(dimension.value()));
   }
 
   const std::string composition = options.get("composition");
@@ -572,28 +585,29 @@ Result<EvaluationRequest> build_request(const Options& options) {
 Result<std::filesystem::path> store_path(const Options& options) {
   const std::string path = options.get("store");
   if (path.empty()) return Status(StatusCode::InvalidArgument, "--store is required");
-  return std::filesystem::path(path);
+  // Every argument is held in UTF-8.
+  return std::filesystem::path(std::u8string(path.begin(), path.end()));
 }
 
 // A read path opens an existing store read-only: reading must never create state, and a
-// missing store is reported rather than materialised. A write path creates the store when
-// the root holds none, which keeps the first declaration a single command.
-StoreOptions store_options(bool read_only) {
+// missing store is reported rather than materialised. So is a store something is written to: only
+// the first declaration creates one, which keeps it a single command.
+StoreOptions store_options(OpenMode mode) {
   StoreOptions options;
-  options.mode = read_only ? OpenMode::ReadOnly : OpenMode::OpenOrCreate;
+  options.mode = mode;
   return options;
 }
 
 int command_declare(const Options& options, bool revise) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
-  Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(false));
-  if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<Envelope> envelope = build_envelope(options);
   if (!envelope.ok()) { write_failure(envelope.status().code(), envelope.status().detail()); return kExitUsage; }
   const Result<Timestamp> at = parse_time(options.get("at"), "request timestamp");
   if (!at.ok()) { write_failure(at.status().code(), at.status().detail()); return kExitUsage; }
+  Result<std::unique_ptr<EnvelopeService>> service = EnvelopeService::open(
+      path.value(), store_options(revise ? OpenMode::OpenExisting : OpenMode::OpenOrCreate));
+  if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
 
   if (!revise) {
     DeclareInput input;
@@ -654,7 +668,7 @@ int command_show(const Options& options, bool explicit_revision) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   Result<EnvelopeView> view = Result<EnvelopeView>(Status(StatusCode::InvalidArgument, "unset"));
   if (explicit_revision) {
@@ -678,7 +692,7 @@ int command_list(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<std::vector<EnvelopeView>> views = service.value()->list_envelopes();
   if (!views.ok()) { write_failure(views.status().code(), views.status().detail()); return kExitFailure; }
@@ -700,7 +714,7 @@ int command_evaluate(const Options& options, bool authorize) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(!authorize));
+      EnvelopeService::open(path.value(), store_options(authorize ? OpenMode::OpenExisting : OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<EvaluationRequest> request = build_request(options);
   if (!request.ok()) { write_failure(request.status().code(), request.status().detail()); return kExitUsage; }
@@ -736,7 +750,7 @@ int command_verify(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   VerifyInput input;
   if (options.has("decision")) input.decision_id = options.get("decision");
@@ -777,7 +791,7 @@ int command_decision(const Options& options, bool listing) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   JsonWriter writer(std::cout);
   if (!listing) {
@@ -812,7 +826,7 @@ int command_record_usage(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(false));
+      EnvelopeService::open(path.value(), store_options(OpenMode::OpenExisting));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<Timestamp> at = parse_time(options.get("at"), "request timestamp");
   if (!at.ok()) { write_failure(at.status().code(), at.status().detail()); return kExitUsage; }
@@ -843,6 +857,8 @@ int command_record_usage(const Options& options) {
     }
     if (fields.size() >= 3U) delta.principal = fields[2];
     if (fields.size() >= 4U) delta.compatibility_class = fields[3];
+    if (delta.principal.empty()) delta.principal = options.get("principal");
+    if (delta.compatibility_class.empty()) delta.compatibility_class = options.get("class");
     delta.source = options.get("source");
     if (fields.size() >= 2U && fields[1] == "observed") {
       write_failure(StatusCode::InvalidArgument,
@@ -875,7 +891,7 @@ int command_record_observation(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(false));
+      EnvelopeService::open(path.value(), store_options(OpenMode::OpenExisting));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<Timestamp> at = parse_time(options.get("at"), "observation timestamp");
   if (!at.ok()) { write_failure(at.status().code(), at.status().detail()); return kExitUsage; }
@@ -904,6 +920,7 @@ int command_record_observation(const Options& options) {
       entry.status = MeasureStatus::Unknown;
     }
     if (fields.size() >= 3U) entry.principal = fields[2];
+    if (entry.principal.empty()) entry.principal = options.get("principal");
     entry.observed_at = at.value();
     entry.source = options.get("source");
     input.entries.push_back(std::move(entry));
@@ -929,7 +946,7 @@ int command_committed(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<CommittedMap> committed = service.value()->committed_usage(options.get("id"));
   if (!committed.ok()) { write_failure(committed.status().code(), committed.status().detail()); return kExitFailure; }
@@ -945,9 +962,10 @@ int command_committed(const Options& options) {
       inner.string_field("principal", pair.first.principal);
       inner.string_field("compatibility_class", pair.first.compatibility_class);
       inner.signed_field("value", pair.second.value);
-      inner.string_field("formatted", format_quantity(static_cast<Nanounits>(pair.second.value < 0
-                                                                         ? -pair.second.value
-                                                                         : pair.second.value)));
+      const Nanounits magnitude = pair.second.value < 0
+                                      ? Nanounits{0} - static_cast<Nanounits>(pair.second.value)
+                                      : static_cast<Nanounits>(pair.second.value);
+      inner.string_field("formatted", (pair.second.value < 0 ? "-" : "") + format_quantity(magnitude));
       inner.string_field("observed_at", format_timestamp(pair.second.observed_at));
       inner.string_field("source", pair.second.source);
     });
@@ -962,7 +980,7 @@ int command_observations(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<std::vector<ObservationEntry>> entries = service.value()->observations(options.get("id"));
   if (!entries.ok()) { write_failure(entries.status().code(), entries.status().detail()); return kExitFailure; }
@@ -998,7 +1016,7 @@ int command_history(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<std::vector<HistoryEntry>> entries = service.value()->history(options.get("id"));
   if (!entries.ok()) { write_failure(entries.status().code(), entries.status().detail()); return kExitFailure; }
@@ -1029,7 +1047,7 @@ int command_retire(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(false));
+      EnvelopeService::open(path.value(), store_options(OpenMode::OpenExisting));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<Timestamp> at = parse_time(options.get("at"), "request timestamp");
   if (!at.ok()) { write_failure(at.status().code(), at.status().detail()); return kExitUsage; }
@@ -1066,7 +1084,7 @@ int command_statistics(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(true));
+      EnvelopeService::open(path.value(), store_options(OpenMode::ReadOnly));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Result<StoreStatistics> stats = service.value()->statistics();
   if (!stats.ok()) { write_failure(stats.status().code(), stats.status().detail()); return kExitFailure; }
@@ -1101,7 +1119,7 @@ int command_compact(const Options& options) {
   const Result<std::filesystem::path> path = store_path(options);
   if (!path.ok()) { write_failure(path.status().code(), path.status().detail()); return kExitUsage; }
   Result<std::unique_ptr<EnvelopeService>> service =
-      EnvelopeService::open(path.value(), store_options(false));
+      EnvelopeService::open(path.value(), store_options(OpenMode::OpenExisting));
   if (!service.ok()) { write_failure(service.status().code(), service.status().detail()); return kExitFailure; }
   const Status status = service.value()->compact();
   if (!status.ok()) { write_failure(status.code(), status.detail()); return kExitFailure; }
@@ -1225,7 +1243,13 @@ int run_command(const std::vector<std::string>& arguments) {
 
 int run(const std::vector<std::string>& arguments) {
   try {
-    return run_command(arguments);
+    const int status = run_command(arguments);
+    std::cout.flush();
+    if (!std::cout.good()) {
+      std::cerr << "the output could not be written completely\n";
+      return status == kExitOk ? kExitFailure : status;
+    }
+    return status;
   } catch (const std::exception& error) {
     write_failure(StatusCode::UnsupportedOperation, std::string("unhandled failure: ") + error.what());
     return kExitFailure;
@@ -1238,7 +1262,24 @@ int run(const std::vector<std::string>& arguments) {
 int main(int argc, char** argv) {
   std::vector<std::string> arguments;
   arguments.reserve(static_cast<std::size_t>(argc > 1 ? argc - 1 : 0));
+#if defined(_WIN32)
+  // The narrow arguments are in the active code page, which cannot spell every reason and every
+  // path, and what the tool stores and prints is UTF-8.
+  static_cast<void>(argv);
+  int count = 0;
+  wchar_t** const wide = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+  for (int index = 1; wide != nullptr && index < count; ++index) {
+    const int size = ::WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, nullptr, 0, nullptr, nullptr);
+    std::string argument(size > 0 ? static_cast<std::size_t>(size) : std::size_t{1}, '\0');
+    static_cast<void>(
+        ::WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, argument.data(), size, nullptr, nullptr));
+    argument.pop_back();
+    arguments.push_back(std::move(argument));
+  }
+  if (wide != nullptr) static_cast<void>(::LocalFree(static_cast<HLOCAL>(wide)));
+#else
   for (int index = 1; index < argc; ++index) arguments.emplace_back(argv[index] == nullptr ? "" : argv[index]);
+#endif
   // Standard output is used for exactly one canonical JSON object, so it is streamed
   // without buffering surprises and never interleaved with diagnostics.
   std::ios::sync_with_stdio(true);

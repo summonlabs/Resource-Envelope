@@ -306,6 +306,10 @@ Status apply_journal_entry(StoreState& state, const JournalEntry& entry, std::ui
         return Status(StatusCode::StoreCorrupt, "declaration frame carries no declaration");
       }
       const Envelope& envelope = entry.declaration->envelope;
+      if (state.envelopes.size() >= kMaxEnvelopeCount &&
+          state.envelopes.find(envelope.id) == state.envelopes.end()) {
+        return Status(StatusCode::StoreLimitExceeded, "the store holds more envelopes than permitted");
+      }
       EnvelopeEntry& target = state.envelopes[envelope.id];
       if (target.tombstoned) {
         return Status(StatusCode::StoreCorrupt, "declaration names a retired envelope");
@@ -610,8 +614,11 @@ Result<DecodedSnapshot> decode_store_state(std::span<const std::uint8_t> data) {
       record.envelope = std::move(envelope.value());
       entry.revisions.push_back(std::move(record));
     }
+    // Every key is kept, also that of a revision retention has dropped: it is what tells a late
+    // retry from a new claim. So there may be more keys than retained revisions, and the bound is
+    // what the remaining bytes can hold.
     const std::uint32_t key_count = reader.u32();
-    if (!reader.ok() || key_count > kMaxRetainedRevisionsPerEnvelope) {
+    if (!reader.ok() || key_count > reader.remaining() / 12U) {
       return Status(StatusCode::OutOfRange, "the snapshot declares too many revision keys");
     }
     for (std::uint32_t key_index = 0; key_index < key_count; ++key_index) {
@@ -715,7 +722,8 @@ Result<DecodedSnapshot> decode_store_state(std::span<const std::uint8_t> data) {
   }
   // The state and the metadata that accompanies it must agree, so a snapshot cannot report
   // one set of counters and carry another.
-  if (state.revision_count != count_revisions(state)) {
+  // The count is that of every revision ever declared, and retention drops the oldest ones.
+  if (state.revision_count < count_revisions(state)) {
     return Status(StatusCode::StoreIntegrityMismatch, "the snapshot revision count disagrees with its content");
   }
   if (metadata.envelope_count != state.envelopes.size() ||
@@ -795,16 +803,6 @@ void JournalSession::stage_observation(ObservationEntry entry) {
   journal.observation = std::move(entry);
   append(std::move(journal));
 }
-
-namespace {
-
-std::string quote_for_diagnostic(const std::filesystem::path& path) {
-  // Diagnostics name a file by its own name only: an absolute path would embed the
-  // host layout in a message that is printed and persisted.
-  return path.filename().string();
-}
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // Store implementation
@@ -894,6 +892,17 @@ Status Store::Impl::ensure_layout() {
     std::filesystem::create_directories(root_, error);
     if (error) return Status(StatusCode::StoreIoError, "the store directory could not be created");
   }
+  if (options_.mode != OpenMode::OpenOrCreate) {
+    // Only a store is opened, so nothing is put into a directory that holds none: not the lock
+    // file, and not the segment directory.
+    const bool manifest = std::filesystem::exists(manifest_path(), error);
+    if (error) return Status(StatusCode::StoreIoError, "the store directory could not be inspected");
+    const bool fence = std::filesystem::exists(fence_path(), error);
+    if (error) return Status(StatusCode::StoreIoError, "the store directory could not be inspected");
+    if (!manifest && !fence) {
+      return Status(StatusCode::StoreNotFound, "no store was found at the supplied root");
+    }
+  }
   if (options_.mode != OpenMode::ReadOnly) {
     std::filesystem::create_directories(segments_path(), error);
     if (error) return Status(StatusCode::StoreIoError, "the segment directory could not be created");
@@ -924,10 +933,17 @@ Status Store::Impl::write_fence(std::uint64_t epoch, bool create_only) {
     return Status(StatusCode::StoreExists, "a store fence already exists");
   }
   const Bytes payload = encode_fence(epoch);
-  Result<internal::FileHandle> handle = internal::FileHandle::create_truncate(fence_path());
+  // The fence is overwritten in place, in one write of its fixed length. Truncating it first
+  // would leave a moment in which a process that dies leaves an empty fence, and a store whose
+  // fence cannot be read is never opened again.
+  Result<internal::FileHandle> handle = internal::FileHandle::open_write_append(fence_path());
   if (!handle.ok()) return handle.status();
   Status status = handle.value().write_at(0U, payload);
   if (!status.ok()) return status;
+  if (handle.value().size() != payload.size()) {
+    status = handle.value().truncate(payload.size());
+    if (!status.ok()) return status;
+  }
   status = handle.value().flush();
   if (!status.ok()) return status;
   std::vector<std::uint8_t> readback;
@@ -1014,8 +1030,19 @@ Status Store::Impl::publish_manifest(const Manifest& manifest) {
   // Publication. Everything the manifest names is already durable and verified, so this
   // replacement is the atomic commit point of the whole transaction.
   status = internal::replace_file(manifest_temp_path(), manifest_path());
-  if (!status.ok()) return status;
-  return internal::flush_directory(root_);
+  if (status.ok()) status = internal::flush_directory(root_);
+  if (!status.ok()) {
+    // A replacement can take effect and still be reported as failed, for example when only the
+    // directory could not be flushed. What the next open reads decides: taking back the frames of
+    // a commit the live manifest already names would destroy the store.
+    const Result<internal::FileHandle> live = internal::FileHandle::open_read(manifest_path());
+    std::vector<std::uint8_t> bytes;
+    const bool published = live.ok() && live.value().size() == payload.size() &&
+                           live.value().read_at(0U, payload.size(), bytes).ok() &&
+                           constant_time_equal(bytes, payload);
+    if (!published) return status;
+  }
+  return Status{};
 }
 
 Status Store::Impl::scan_segments(std::vector<std::uint64_t>& epochs) const {
@@ -1387,6 +1414,13 @@ Status Store::Impl::write_snapshot_segment(std::uint64_t epoch, const StoreState
   if (payload.size() > kMaxFramePayloadBytes) {
     return Status(StatusCode::StoreLimitExceeded, "the snapshot payload exceeds the maximum frame size");
   }
+  // The snapshot replaces every segment before it, so it is decoded the way the next open decodes
+  // it before anything names it.
+  const Result<DecodedSnapshot> readable = decode_store_state(payload);
+  if (!readable.ok()) {
+    return Status(StatusCode::StoreUnverified,
+                  "the snapshot could not be read back: " + readable.status().describe());
+  }
   const std::filesystem::path path = segments_path() / segment_file_name(epoch);
   Result<internal::FileHandle> handle = internal::FileHandle::create_truncate(path);
   if (!handle.ok()) return handle.status();
@@ -1445,8 +1479,12 @@ Status Store::Impl::open() {
                                                        : internal::LockMode::Exclusive);
   if (!status.ok()) return status;
   std::error_code error;
-  const bool manifest_present = std::filesystem::exists(manifest_path(), error) && !error;
-  const bool fence_present = std::filesystem::exists(fence_path(), error) && !error;
+  // A file that cannot be looked at now is not an absent one: taking it for absent would create a
+  // new store over the one that is there.
+  const bool manifest_present = std::filesystem::exists(manifest_path(), error);
+  if (error) return Status(StatusCode::StoreIoError, "the store manifest could not be inspected");
+  const bool fence_present = std::filesystem::exists(fence_path(), error);
+  if (error) return Status(StatusCode::StoreIoError, "the epoch fence could not be inspected");
   if (!manifest_present && !fence_present) {
     if (options_.mode != OpenMode::OpenOrCreate) {
       return Status(StatusCode::StoreNotFound, "no store was found at the supplied root");
@@ -1477,8 +1515,12 @@ Status Store::Impl::open() {
     // A crash between the frame writes and the manifest publication leaves frames that
     // no publication named. They are removed so the segment holds exactly the committed
     // prefix, which is what makes the next commit verifiable.
-    status = cut_segment_to_committed(manifest_.delta_segment);
-    if (!status.ok()) return status;
+    //
+    // A reader has not written them and does not remove them. It never reads them either.
+    if (options_.mode != OpenMode::ReadOnly) {
+      status = cut_segment_to_committed(manifest_.delta_segment);
+      if (!status.ok()) return status;
+    }
   }
   if (options_.mode != OpenMode::ReadOnly && options_.remove_orphan_segments) {
     // A segment no manifest references is never authority: it is the residue of a commit that
@@ -1554,6 +1596,13 @@ Status Store::Impl::write_transaction(const std::function<Status(JournalSession&
 
   const std::uint64_t base_sequence = state.state_sequence + 1U;
   JournalSession session(state, base_sequence, [&state](const JournalEntry& entry) {
+    // A record the next open could not decode would make the whole store unreadable, so it is
+    // decoded the way that open does it, before it is accepted.
+    const Result<JournalEntry> readable = decode_journal_entry(canonical_journal_entry(entry));
+    if (!readable.ok()) {
+      return Status(StatusCode::InvalidArgument,
+                    "the record could not be read back: " + readable.status().describe());
+    }
     // Every staged record is applied to the in-memory state before anything is written,
     // so a transaction the store would refuse cannot reach the disk.
     const Status applied = apply_journal_entry(state, entry, entry.sequence);
@@ -1715,18 +1764,20 @@ Status Store::Impl::write_transaction(const std::function<Status(JournalSession&
     }
     return status;
   }
-  return refresh_total_bytes();
+  (void)refresh_total_bytes();
+  return Status{};
 }
 
 Status Store::Impl::collect_garbage() {
-  std::error_code error;
+  // Nothing collected here is ever read as authority, so a file that something else holds open is
+  // left for the next time. It is no reason to refuse a store or a commit that is published.
   bool removed = false;
-  Status status = remove_file_if_present(manifest_temp_path(), removed);
-  if (!status.ok()) return status;
-  recovery_.temp_files_removed += removed ? 1U : 0U;
-
+  if (options_.mode != OpenMode::ReadOnly) {
+    (void)remove_file_if_present(manifest_temp_path(), removed);
+    recovery_.temp_files_removed += removed ? 1U : 0U;
+  }
   std::vector<std::uint64_t> epochs;
-  status = scan_segments(epochs);
+  Status status = scan_segments(epochs);
   if (!status.ok()) return status;
   for (const std::uint64_t epoch : epochs) {
     if (epoch == manifest_.snapshot_segment || epoch == manifest_.delta_segment) continue;
@@ -1736,8 +1787,7 @@ Status Store::Impl::collect_garbage() {
       ++recovery_.orphan_segments;
       continue;
     }
-    status = remove_file_if_present(segments_path() / segment_file_name(epoch), removed);
-    if (!status.ok()) return status;
+    (void)remove_file_if_present(segments_path() / segment_file_name(epoch), removed);
     if (removed) ++recovery_.orphan_segments;
   }
   return Status{};
@@ -1795,8 +1845,6 @@ Status Store::Impl::compact() {
     (void)remove_file_if_present(segments_path() / segment_file_name(new_epoch), removed);
     return status;
   }
-  const std::uint64_t previous_snapshot = manifest_.snapshot_segment;
-  const std::uint64_t previous_delta = manifest_.delta_segment;
   manifest_ = next;
   // The snapshot epoch is not a delta segment, so no open delta is carried over: the next
   // append allocates one of its own.
@@ -1806,19 +1854,9 @@ Status Store::Impl::compact() {
   // Superseded segments are removed only after the manifest that stops naming them is
   // durable. A crash before this point leaves them present and unreferenced, which the
   // next open collects.
-  std::vector<std::uint64_t> epochs;
-  status = scan_segments(epochs);
-  if (!status.ok()) return status;
-  for (const std::uint64_t epoch : epochs) {
-    if (epoch == new_epoch || epoch == previous_snapshot || epoch == previous_delta) continue;
-    bool removed = false;
-    status = remove_file_if_present(segments_path() / segment_file_name(epoch), removed);
-    if (!status.ok()) return status;
-  }
-  status = collect_garbage();
-
-  if (!status.ok()) return status;
-  return refresh_total_bytes();
+  (void)collect_garbage();
+  (void)refresh_total_bytes();
+  return Status{};
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,7 @@
 #include "support/testing.hpp"
 
+#include <limits>
+
 #include "resource_envelope/quantity.hpp"
 
 using namespace resource_envelope;

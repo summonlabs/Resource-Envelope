@@ -24,24 +24,11 @@ bool saturated_add(Nanounits left, Nanounits right, Nanounits& out) noexcept {
   return true;
 }
 
-Nanounits saturated_sum(Nanounits left, Nanounits right) noexcept {
-  Nanounits out = 0;
-  if (!saturated_add(left, right, out)) return kArithmeticCeiling;
-  return out;
-}
-
-bool all_zero(const std::vector<std::uint64_t>& counts) noexcept {
-  for (const std::uint64_t count : counts) {
-    if (count != 0) return false;
-  }
-  return true;
-}
-
-std::uint64_t first_non_zero_index(const std::vector<std::uint64_t>& counts) noexcept {
-  for (std::size_t index = 0; index < counts.size(); ++index) {
-    if (counts[index] != 0) return static_cast<std::uint64_t>(index);
-  }
-  return 0;
+// A compatibility class as every durable record can carry it: canonical, and within the bound
+// the records are read back with.
+bool is_compatibility_class(const std::string& text) noexcept {
+  return text.size() <= kCompatibilityClassMaxLength &&
+         validate_identifier(text, IdentifierUse::Canonical) == TextDefect::None;
 }
 
 // Committed usage for one dimension, resolved from durable state and then from
@@ -82,15 +69,6 @@ struct EvaluationBuilder {
   }
 };
 
-std::string issue_detail(const Issue& issue) { return issue.detail; }
-
-void merge_secondary(EvaluationResult& target, const EvaluationResult& source) {
-  for (const StatusCode code : source.secondary) {
-    if (std::find(target.secondary.begin(), target.secondary.end(), code) == target.secondary.end()) {
-      target.secondary.push_back(code);
-    }
-  }
-}
 
 // Validates the request structure before anything else is consulted, so a malformed
 // input can never reach the arithmetic or produce a partial determination.
@@ -146,8 +124,7 @@ void validate_request(EvaluationBuilder& builder) {
       builder.note(RefusalStage::RequestValidation, StatusCode::OutOfRange, kind,
                    "requested quantity exceeds the representable envelope magnitude");
     }
-    if (!item.compatibility_class.empty() &&
-        validate_identifier(item.compatibility_class, IdentifierUse::Canonical) != TextDefect::None) {
+    if (!item.compatibility_class.empty() && !is_compatibility_class(item.compatibility_class)) {
       builder.note(RefusalStage::RequestValidation, StatusCode::InvalidIdentifier, kind,
                    "requested compatibility class is not a canonical identifier");
     }
@@ -174,9 +151,14 @@ void validate_request(EvaluationBuilder& builder) {
       builder.note(RefusalStage::RequestValidation, StatusCode::InvalidArgument, item.kind,
                    "evidence item carries no observation, commitment, declaration or threshold");
     }
+    if (item.exclusive.has_value() && !item.exclusive->compatibility_class.empty() &&
+        !is_compatibility_class(item.exclusive->compatibility_class)) {
+      builder.note(RefusalStage::RequestValidation, StatusCode::InvalidIdentifier, item.kind,
+                   "the held compatibility class is not a canonical identifier");
+    }
   }
   for (const std::string& token : request.accepted_classes) {
-    if (validate_identifier(token, IdentifierUse::Canonical) != TextDefect::None) {
+    if (!is_compatibility_class(token)) {
       builder.note(RefusalStage::RequestValidation, StatusCode::InvalidIdentifier, std::nullopt,
                    "accepted compatibility class is not a canonical identifier");
     }
@@ -188,7 +170,11 @@ void validate_request(EvaluationBuilder& builder) {
 // no entry for the dimension at all, and a caller-supplied commitment is applied
 // afterwards at the dimension level, so a later claim can never silently displace a
 // recorded figure.
-CommittedView resolve_committed(EvaluationBuilder& builder, const Target& target, DimensionKind kind) {
+//
+// With `principal` only what that principal has taken is counted: a limit that applies to each
+// principal separately is not consumed by the others.
+CommittedView resolve_committed(EvaluationBuilder& builder, const Target& target, DimensionKind kind,
+                                const std::string* principal) {
   CommittedView view;
   const std::string& envelope_id =
       builder.committed_envelope_id.empty() ? target.envelope->id : builder.committed_envelope_id;
@@ -202,6 +188,7 @@ CommittedView resolve_committed(EvaluationBuilder& builder, const Target& target
     bool negative = false;
     for (auto iterator = lower; iterator != builder.committed->end(); ++iterator) {
       if (iterator->first.envelope_id != envelope_id || iterator->first.kind != kind) break;
+      if (principal != nullptr && iterator->first.principal != *principal) continue;
       any = true;
       if (iterator->second.value < 0) {
         negative = true;
@@ -231,8 +218,10 @@ CommittedView resolve_committed(EvaluationBuilder& builder, const Target& target
     }
   }
 
+  // A commitment declared on the envelope is the total of every principal, and one that is
+  // declared unknown is unknown: it is not the number the unused field happens to hold.
   const DimensionSpec* spec = target.envelope->find(kind);
-  if (spec != nullptr && spec->committed.has_value()) {
+  if (principal == nullptr && spec != nullptr && spec->committed.has_value() && spec->committed->known()) {
     view.known = true;
     view.value = spec->committed->value;
   }
@@ -362,6 +351,19 @@ void constrain_exclusive(EvaluationBuilder& builder, const DimensionRequest& req
       item.outcome = DimensionOutcome::Denied;
       builder.note(RefusalStage::DimensionConstraint, StatusCode::RejectedExclusiveConflict, kind,
                    "the dimension is already held by an incompatible principal");
+      return;
+    }
+    // At most one principal may hold the dimension, so an equal class is not enough: the holder
+    // has to be the principal that asks.
+    const std::string& holder = evidence->exclusive->holder_identity;
+    if (holder.empty() || request.principal.empty()) {
+      item.outcome = DimensionOutcome::Indeterminate;
+      builder.note(RefusalStage::DimensionConstraint, StatusCode::MissingObservation, kind,
+                   "the dimension is held and it is not evidenced that the requesting principal holds it");
+    } else if (holders > 1U || holder != request.principal) {
+      item.outcome = DimensionOutcome::Denied;
+      builder.note(RefusalStage::DimensionConstraint, StatusCode::RejectedExclusiveConflict, kind,
+                   "the dimension is already held by another principal");
     }
     return;
   }
@@ -394,7 +396,8 @@ void constrain_non_consumable(EvaluationBuilder& builder, const DimensionSpec& s
     required = spec.hard_limit;
   }
   if (evidence != nullptr && evidence->threshold.has_value() && evidence->threshold->known()) {
-    required = evidence->threshold->required;
+    // The envelope is the authority. Evidence may ask for more than it declares, never for less.
+    required = std::max(required.value_or(0U), evidence->threshold->required);
   }
   item.required_threshold = required;
 
@@ -406,8 +409,9 @@ void constrain_non_consumable(EvaluationBuilder& builder, const DimensionSpec& s
 
   if (kind == DimensionKind::RedundancyLevel) {
     item.desired_level = request.level;
-    if (declared.has_value() && *declared <= static_cast<Nanounits>(kUnitCountMax)) {
-      item.declared_level = static_cast<std::uint32_t>(*declared);
+    // A level is a count of levels, and the quantity that declares it counts nanounits.
+    if (declared.has_value() && *declared / kNanounitsPerUnit <= static_cast<Nanounits>(kUnitCountMax)) {
+      item.declared_level = static_cast<std::uint32_t>(*declared / kNanounitsPerUnit);
     }
     if (request.operational_spare.has_value()) item.operational_spare = *request.operational_spare;
 
@@ -526,7 +530,15 @@ DimensionResult evaluate_dimension(EvaluationBuilder& builder, const Target& tar
   }
 
   const Nanounits available = *spec->hard_limit - spec->reserved;
-  CommittedView committed = resolve_committed(builder, target, request.kind);
+  const bool per_principal = spec->indexing == DimensionIndexing::PerPrincipal;
+  if (per_principal && request.principal.empty() && request.quantity != 0U) {
+    item.outcome = DimensionOutcome::Indeterminate;
+    builder.note(RefusalStage::DimensionConstraint, StatusCode::IndeterminateUnknownCommitted, request.kind,
+                 "the limit applies to each principal separately and the request names no principal");
+    return item;
+  }
+  CommittedView committed =
+      resolve_committed(builder, target, request.kind, per_principal ? &request.principal : nullptr);
   if (!committed.known && have_call_committed && call_committed.known()) {
     committed.known = true;
     committed.value = call_committed.value;
@@ -590,10 +602,7 @@ DimensionResult evaluate_dimension(EvaluationBuilder& builder, const Target& tar
   return item;
 }
 
-DimensionResult evaluate_dimension(EvaluationBuilder& builder, const Target& target,
-                                   const DimensionRequest& request, const DimensionSpec* spec,
-                                   bool have_call_committed, const CommittedUsage& call_committed);
-void evaluate_target(EvaluationBuilder& builder, const Target& target);
+void evaluate_target(EvaluationBuilder& builder, const Target& target, bool composed);
 
 // Aggregation order. Refusal stages are compared first and, within a stage, a
 // dimension constraint outranks an arithmetic overflow because the constraint is
@@ -619,8 +628,9 @@ Outcome outcome_for(StatusCode code) noexcept {
   }
 }
 
-// Resolves the request against one envelope and appends the per-dimension results.
-void evaluate_target(EvaluationBuilder& builder, const Target& target) {
+// Resolves the request against one envelope and appends the per-dimension results. A composed
+// envelope only adds constraints: where it declares none, the principal envelope decides alone.
+void evaluate_target(EvaluationBuilder& builder, const Target& target, bool composed) {
   const EvaluationRequest& request = *builder.request;
   std::set<DimensionKind> requested;
   for (const DimensionRequest& dimension : request.dimensions) {
@@ -636,9 +646,11 @@ void evaluate_target(EvaluationBuilder& builder, const Target& target) {
       break;
     }
     const DimensionSpec* spec = target.envelope->find(dimension.kind);
+    if (composed && spec == nullptr) continue;
     builder.result.dimensions.push_back(
         evaluate_dimension(builder, target, dimension, spec, have_call_committed, call_committed));
   }
+  if (composed) return;
   // Evidence for a dimension the caller did not request is recorded but never
   // evaluated: an envelope is never consulted about dimensions nobody asked for.
   for (const Evidence& evidence : request.evidence.items) {
@@ -800,11 +812,11 @@ EvaluationResult evaluate_with_context(const EvaluationContext& context, const E
     // confirmation is never treated as agreement.
     const bool identity_declared = context.envelope->identity_digest.known();
     const bool identity_supplied = !request.identity.identity.id.empty();
-    if (identity_declared && identity_supplied) {
+    if (identity_supplied) {
       if (request.identity.identity != context.envelope->scope.identity) {
         builder.note(RefusalStage::GenerationBinding, StatusCode::IdentityBindingMismatch, std::nullopt,
                      "the supplied identity generation is not the generation the envelope is bound to");
-      } else if (context.envelope->identity_digest != request.identity.digest) {
+      } else if (identity_declared && context.envelope->identity_digest != request.identity.digest) {
         builder.note(RefusalStage::GenerationBinding, StatusCode::IdentityBindingMismatch, std::nullopt,
                      "the supplied identity digest is not the digest the envelope is bound to");
       }
@@ -823,6 +835,15 @@ EvaluationResult evaluate_with_context(const EvaluationContext& context, const E
                    "the envelope effective window has not started at the evaluation timestamp");
     }
 
+    if (conjunctive && context.facility_envelope != nullptr) {
+      if (context.facility_envelope->window.ended_at(request.at)) {
+        builder.note(RefusalStage::EffectiveWindow, StatusCode::ExpiredAuthority, std::nullopt,
+                     "the facility envelope effective window has ended at the evaluation timestamp");
+      } else if (!context.facility_envelope->window.started_at(request.at)) {
+        builder.note(RefusalStage::EffectiveWindow, StatusCode::EnvelopeNotCurrent, std::nullopt,
+                     "the facility envelope effective window has not started at the evaluation timestamp");
+      }
+    }
     // Stage: requested revision.
     if (request.expected_envelope_revision.has_value() &&
         *request.expected_envelope_revision != context.envelope->revision) {
@@ -915,7 +936,7 @@ EvaluationResult evaluate_with_context(const EvaluationContext& context, const E
     primary.stored_sequence = context.envelope_stored_sequence;
     primary.record_digest = builder.result.envelope_digest;
     const std::size_t primary_begin = builder.result.dimensions.size();
-    evaluate_target(builder, primary);
+    evaluate_target(builder, primary, false);
     const std::size_t primary_end = builder.result.dimensions.size();
 
     if (request.facility_composition == FacilityComposition::ConjunctiveWithFacility &&
@@ -926,13 +947,11 @@ EvaluationResult evaluate_with_context(const EvaluationContext& context, const E
       facility.record_digest = record_digest(*context.facility_envelope);
       const std::string saved_id = builder.committed_envelope_id;
       builder.committed_envelope_id = context.facility_envelope->id;
-      std::vector<DimensionResult> facility_results;
-      const auto swap_sink = [&builder, &facility_results]() {
-        facility_results = std::move(builder.result.dimensions);
-        builder.result.dimensions.clear();
-      };
-      evaluate_target(builder, facility);
-      swap_sink();
+      std::vector<DimensionResult> principal_results = std::move(builder.result.dimensions);
+      builder.result.dimensions.clear();
+      evaluate_target(builder, facility, true);
+      const std::vector<DimensionResult> facility_results = std::move(builder.result.dimensions);
+      builder.result.dimensions.clear();
       builder.committed_envelope_id = saved_id;
 
       // Combine per dimension: the principal determination is the base and the
@@ -940,10 +959,9 @@ EvaluationResult evaluate_with_context(const EvaluationContext& context, const E
       std::vector<DimensionResult> combined;
       combined.reserve(primary_end - primary_begin);
       for (std::size_t index = primary_begin; index < primary_end; ++index) {
-        DimensionResult merged = builder.result.dimensions[index - primary_begin];
+        DimensionResult merged = principal_results[index - primary_begin];
         for (const DimensionResult& facility_result : facility_results) {
           if (facility_result.kind != merged.kind) continue;
-          if (facility_result.outcome == DimensionOutcome::NotDeclared) break;
           merged = combine_dimension(merged, facility_result);
           break;
         }

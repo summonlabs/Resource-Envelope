@@ -67,7 +67,29 @@ Digest observation_entries_digest(const std::vector<ObservationEntry>& entries) 
 }
 
 bool is_idempotency_key(const std::string& key) {
-  return !key.empty() && key.size() <= kIdempotencyKeyMaxLength;
+  return !key.empty() && key.size() <= kIdempotencyKeyMaxLength && is_valid_utf8(key);
+}
+
+// The bound a source token is read back with, in every record that carries one.
+constexpr std::size_t kMaxSourceBytes = 256U;
+
+Status validate_source(const std::string& source) {
+  if (source.size() > kMaxSourceBytes || !is_valid_utf8(source)) {
+    return Status(StatusCode::InvalidText, "a source token is not valid UTF-8 of the permitted length");
+  }
+  return Status{};
+}
+
+bool is_compatibility_class(const std::string& text) {
+  return text.size() <= kCompatibilityClassMaxLength &&
+         validate_identifier(text, IdentifierUse::Canonical) == TextDefect::None;
+}
+
+// The sign and the magnitude of a signed amount, for every amount the type can hold.
+std::string signed_quantity(std::int64_t amount) {
+  const Nanounits magnitude = amount < 0 ? Nanounits{0} - static_cast<Nanounits>(amount)
+                                         : static_cast<Nanounits>(amount);
+  return (amount < 0 ? "-" : "+") + format_quantity(magnitude);
 }
 
 std::uint64_t fnv1a64_id(const DecisionRecord& record) noexcept {
@@ -120,6 +142,16 @@ Status validate_envelope_shape(const Envelope& envelope) {
   if (envelope.provenance.reason.size() > kProvenanceMaxLength) {
     return Status(StatusCode::OutOfRange, "the declaration reason exceeds the permitted length");
   }
+  if (!is_valid_utf8(envelope.provenance.reason)) {
+    return Status(StatusCode::InvalidText, "the declaration reason is not valid UTF-8");
+  }
+  if (envelope.supersedes.has_value() &&
+      validate_identifier(*envelope.supersedes, IdentifierUse::Canonical) != TextDefect::None) {
+    return Status(StatusCode::InvalidIdentifier, "the superseded envelope is not a canonical identifier");
+  }
+  if (envelope.merged_from.size() > kMaxDimensionsPerEnvelope) {
+    return Status(StatusCode::OutOfRange, "the lineage list exceeds the permitted length");
+  }
 
   if (envelope.window.effective_from.has_value() && !is_valid_timestamp(*envelope.window.effective_from)) {
     return Status(StatusCode::OutOfRange, "the effective window start is outside the representable range");
@@ -154,8 +186,11 @@ Status validate_envelope_shape(const Envelope& envelope) {
       return Status(StatusCode::InsufficientReserved,
                     "a declared reservation exceeds the limit it is reserved from");
     }
-    if (!spec.compatibility_class.empty() &&
-        validate_identifier(spec.compatibility_class, IdentifierUse::Canonical) != TextDefect::None) {
+    if (spec.committed.has_value()) {
+      const Status source = validate_source(spec.committed->source);
+      if (!source.ok()) return source;
+    }
+    if (!spec.compatibility_class.empty() && !is_compatibility_class(spec.compatibility_class)) {
       return Status(StatusCode::InvalidIdentifier, "a declared compatibility class is not canonical");
     }
     if (requires_compatibility_class(spec.kind) && !spec.hard_limit.has_value()) {
@@ -335,7 +370,7 @@ const DecisionRecord* latest_decision_for(const StoreState& state, const std::st
 Result<EnvelopeDeclaration> ServiceImpl::declare(const DeclareInput& input) {
   Envelope envelope = input.envelope;
   envelope.revision = 1U;
-  if (input.idempotency_key.empty() || input.idempotency_key.size() > kIdempotencyKeyMaxLength) {
+  if (!is_idempotency_key(input.idempotency_key)) {
     return Status(StatusCode::InvalidArgument,
                   "a declaration requires an idempotency key of at most the permitted length");
   }
@@ -360,7 +395,12 @@ Result<EnvelopeDeclaration> ServiceImpl::declare(const DeclareInput& input) {
       const auto prior = found->second.revision_keys.find(input.idempotency_key);
       if (prior != found->second.revision_keys.end()) {
         const EnvelopeRevisionRecord* recorded = find_revision_record(found->second, prior->second);
-        if (recorded != nullptr && declaration_payload_digest(recorded->envelope) == payload) {
+        if (recorded != nullptr) {
+          if (declaration_payload_digest(recorded->envelope) != payload) {
+            failure = Status(StatusCode::IdempotencyConflict,
+                             "this idempotency key is already recorded against a different declaration");
+            return failure;
+          }
           claim = recorded;
         }
       }
@@ -425,7 +465,7 @@ Result<EnvelopeDeclaration> ServiceImpl::declare(const DeclareInput& input) {
 
 Result<EnvelopeRevision> ServiceImpl::revise(const ReviseInput& input) {
   Envelope envelope = input.envelope;
-  if (input.idempotency_key.empty() || input.idempotency_key.size() > kIdempotencyKeyMaxLength) {
+  if (!is_idempotency_key(input.idempotency_key)) {
     return Status(StatusCode::InvalidArgument,
                   "a revision requires an idempotency key of at most the permitted length");
   }
@@ -453,8 +493,8 @@ Result<EnvelopeRevision> ServiceImpl::revise(const ReviseInput& input) {
     if (prior != found->second.revision_keys.end()) {
       const EnvelopeRevisionRecord* existing = find_revision_record(found->second, prior->second);
       if (existing == nullptr) {
-        failure = Status(StatusCode::StoreCorrupt,
-                          "a recorded revision key names a revision that is not retained");
+        failure = Status(StatusCode::EnvelopeNotFound,
+                          "the revision this idempotency key produced is no longer retained");
         return failure;
       }
       Envelope replayed_claim = envelope;
@@ -601,9 +641,11 @@ Result<AuthorizeResult> ServiceImpl::authorize(const EvaluationRequest& request)
         report_replay(*existing);
         return Status{};
       }
-    } else {
-      // The authority cannot be resolved any more: it was retired, or a second envelope now
-      // claims the same scope. A retry of a request that was already decided is still answered
+    }
+    {
+      // The envelope that answered may not be the one the scope resolves to any more: it was
+      // retired, another one took its scope since, or a second one now claims the same scope. A
+      // retry of a request that was already decided is still answered
       // from its record, because replay resolution precedes staleness - retirement is a change
       // to the authority, not a reason for a caller to lose the answer it never received. The
       // recorded request digest covers the scope, so a match identifies the caller's claim
@@ -664,6 +706,7 @@ Result<AuthorizeResult> ServiceImpl::authorize(const EvaluationRequest& request)
     DecisionRecord record = build_record(evaluation, request, *envelope, control_epoch, authority_digest,
                                          decision_sequence);
     session.stage_decision(record);
+    if (!session.failure().ok()) return session.failure();
     const auto staged = state.decisions.empty() ? nullptr : &state.decisions.back();
     if (staged == nullptr) {
       return Status(StatusCode::StoreCorrupt, "the staged decision was not applied to the state");
@@ -706,6 +749,8 @@ Result<ObservationResult> ServiceImpl::record_observation(const ObservationInput
     }
     const Status principal = validate_principal_token(entry.principal, "observation principal");
     if (!principal.ok()) return principal;
+    const Status source = validate_source(entry.source);
+    if (!source.ok()) return source;
   }
 
   std::optional<ObservationResult> result;
@@ -775,6 +820,12 @@ Result<TombstoneResult> ServiceImpl::tombstone(const TombstoneInput& input) {
   }
   if (input.reason.size() > kLabelMaxLength) {
     return Status(StatusCode::OutOfRange, "the retirement reason exceeds the permitted length");
+  }
+  if (!is_valid_utf8(input.reason)) {
+    return Status(StatusCode::InvalidText, "the retirement reason is not valid UTF-8");
+  }
+  if (!is_valid_timestamp(input.requested_at)) {
+    return Status(StatusCode::OutOfRange, "the request timestamp is outside the representable range");
   }
   std::optional<TombstoneResult> result;
   const Status status = store_->with_writer([&](JournalSession& session) {
@@ -872,10 +923,11 @@ Result<UsageResult> ServiceImpl::record_usage(const UsageInput& input) {
     }
     const Status principal = validate_principal_token(delta.principal, "usage principal");
     if (!principal.ok()) return principal;
-    if (!delta.compatibility_class.empty() &&
-        validate_identifier(delta.compatibility_class, IdentifierUse::Canonical) != TextDefect::None) {
+    if (!delta.compatibility_class.empty() && !is_compatibility_class(delta.compatibility_class)) {
       return Status(StatusCode::InvalidIdentifier, "a usage compatibility class is not canonical");
     }
+    const Status source = validate_source(delta.source);
+    if (!source.ok()) return source;
     if (cardinality_of(delta.kind) != Cardinality::Consumable) {
       // Only consumable dimensions accumulate. An exclusive or threshold dimension is
       // declared through evidence, not through a running total.
@@ -1043,6 +1095,67 @@ Result<std::vector<ObservationEntry>> ServiceImpl::observations(const std::strin
   return entries;
 }
 
+namespace {
+
+// Judges the envelope a determination relied on against what the store and the caller say now.
+void judge_authority(const VerifyInput& input, const EnvelopeEntry* entry, std::uint64_t revision,
+                     const Digest& digest, AuthorityVerdict& verdict) {
+  if (entry == nullptr || entry->tombstoned) {
+    verdict.state = AuthorityState::EnvelopeMissing;
+    verdict.detail = "the envelope the decision relied on is no longer present";
+    return;
+  }
+  const EnvelopeRevisionRecord* current = current_revision_record(*entry);
+  if (current == nullptr) {
+    verdict.state = AuthorityState::EnvelopeMissing;
+    verdict.detail = "the envelope has no current revision";
+    return;
+  }
+  const Envelope& envelope = current->envelope;
+  verdict.current_revision = envelope.revision;
+  // A binding is confirmed only by the digest itself. An authority that answers that the bound
+  // revision is not current any more, or that gives no answer, has not confirmed it.
+  const auto changed = [](const auto& resolution, const Digest& bound) {
+    return resolution.has_value() && bound.known() &&
+           (resolution->state != ResolutionState::Provided || resolution->digest != bound);
+  };
+  if (revision != envelope.revision) {
+    verdict.state = AuthorityState::EnvelopeRevisionAdvanced;
+    verdict.detail = "the envelope has advanced past the revision the decision relied on";
+  } else if (input.expected_envelope_revision.has_value() &&
+             *input.expected_envelope_revision != envelope.revision) {
+    verdict.state = AuthorityState::EnvelopeRevisionAdvanced;
+    verdict.detail = "the current revision is not the revision the caller expects";
+  } else if (digest != current->record_digest) {
+    verdict.state = AuthorityState::EnvelopeDigestChanged;
+    verdict.detail = "the envelope revision carries a different digest than the decision relied on";
+  } else if (input.expected_envelope_digest.has_value() &&
+             *input.expected_envelope_digest != current->record_digest) {
+    verdict.state = AuthorityState::EnvelopeDigestChanged;
+    verdict.detail = "the envelope revision carries a different digest than the caller expects";
+  } else if (input.at != 0 && envelope.window.ended_at(input.at)) {
+    verdict.state = AuthorityState::EnvelopeExpired;
+    verdict.detail = "the envelope effective window has ended";
+  } else if (input.identity.has_value() && input.identity->identity != envelope.scope.identity) {
+    verdict.state = AuthorityState::IdentityBindingChanged;
+    verdict.detail = "the supplied identity generation is not the generation the envelope is bound to";
+  } else if (input.identity.has_value() && envelope.identity_digest.known() &&
+             input.identity->digest != envelope.identity_digest) {
+    // The identity an envelope binds to is an identifier *and* a digest of the record the owning
+    // authority publishes. A caller that reports a different digest is reporting that the bound
+    // identity record has changed, which invalidates the determination exactly as a changed
+    // generation does.
+    verdict.state = AuthorityState::IdentityBindingChanged;
+    verdict.detail = "the supplied identity digest is not the digest the envelope is bound to";
+  } else if (changed(input.service_class, envelope.service_class_digest) ||
+             changed(input.policy, envelope.policy_digest)) {
+    verdict.state = AuthorityState::ContextBindingChanged;
+    verdict.detail = "a referenced context digest is not confirmed by the authority that owns it";
+  }
+}
+
+}  // namespace
+
 Result<VerifyResult> ServiceImpl::verify_authority(const VerifyInput& input) const {
   if (!input.decision_id.has_value() && !input.expected_envelope_digest.has_value()) {
     return Status(StatusCode::InvalidArgument,
@@ -1066,6 +1179,26 @@ Result<VerifyResult> ServiceImpl::verify_authority(const VerifyInput& input) con
     }
 
     AuthorityVerdict verdict;
+    if (!input.decision_id.has_value()) {
+      // No decision is named: the question is whether the envelope revision with this digest is
+      // still the authority.
+      const EnvelopeEntry* entry = nullptr;
+      for (const auto& pair : state.envelopes) {
+        for (const EnvelopeRevisionRecord& candidate : pair.second.revisions) {
+          if (candidate.record_digest != *input.expected_envelope_digest) continue;
+          entry = &pair.second;
+          verdict.envelope_id = pair.first;
+          verdict.granted_revision = candidate.envelope.revision;
+        }
+      }
+      verdict.granted_control_epoch = store_->control_epoch();
+      verdict.current_control_epoch = store_->control_epoch();
+      judge_authority(input, entry, verdict.granted_revision, *input.expected_envelope_digest, verdict);
+      VerifyResult verified;
+      verified.verdict = verdict;
+      outcome = verified;
+      return Status{};
+    }
     verdict.envelope_id = record.envelope_id;
     verdict.granted_revision = record.envelope_revision;
     verdict.granted_control_epoch = record.control_epoch;
@@ -1081,50 +1214,9 @@ Result<VerifyResult> ServiceImpl::verify_authority(const VerifyInput& input) con
       verdict.detail = "the decision was granted under a control epoch that has been superseded";
     } else {
       const auto found = state.envelopes.find(record.envelope_id);
-      if (found == state.envelopes.end() || found->second.tombstoned) {
-        verdict.state = AuthorityState::EnvelopeMissing;
-        verdict.detail = "the envelope the decision relied on is no longer present";
-      } else {
-        const EnvelopeRevisionRecord* current = current_revision_record(found->second);
-        if (current == nullptr) {
-          verdict.state = AuthorityState::EnvelopeMissing;
-          verdict.detail = "the envelope has no current revision";
-        } else {
-          verdict.current_revision = current->envelope.revision;
-          if (record.envelope_revision != current->envelope.revision) {
-            verdict.state = AuthorityState::EnvelopeRevisionAdvanced;
-            verdict.detail = "the envelope has advanced past the revision the decision relied on";
-          } else if (record.envelope_digest != current->record_digest) {
-            verdict.state = AuthorityState::EnvelopeDigestChanged;
-            verdict.detail = "the envelope revision carries a different digest than the decision relied on";
-          } else if (input.at != 0 && current->envelope.window.ended_at(input.at)) {
-            verdict.state = AuthorityState::EnvelopeExpired;
-            verdict.detail = "the envelope effective window has ended";
-          } else if (input.identity.has_value() &&
-                     input.identity->identity != current->envelope.scope.identity) {
-            verdict.state = AuthorityState::IdentityBindingChanged;
-            verdict.detail = "the supplied identity generation is not the generation the envelope is bound to";
-          } else if (input.identity.has_value() && current->envelope.identity_digest.known() &&
-                     input.identity->digest != current->envelope.identity_digest) {
-            // The identity an envelope binds to is an identifier *and* a digest of the record
-            // the owning authority publishes. A caller that reports a different digest is
-            // reporting that the bound identity record has changed, which invalidates the
-            // determination exactly as a changed generation does.
-            verdict.state = AuthorityState::IdentityBindingChanged;
-            verdict.detail = "the supplied identity digest is not the digest the envelope is bound to";
-          } else if ((input.service_class.has_value() && input.service_class->state == ResolutionState::Provided &&
-                      current->envelope.service_class_digest.known() &&
-                      input.service_class->digest != current->envelope.service_class_digest) ||
-                     (input.policy.has_value() && input.policy->state == ResolutionState::Provided &&
-                      current->envelope.policy_digest.known() &&
-                      input.policy->digest != current->envelope.policy_digest)) {
-            verdict.state = AuthorityState::ContextBindingChanged;
-            verdict.detail = "a referenced context digest no longer matches the envelope binding";
-          }
-        }
-      }
+      judge_authority(input, found == state.envelopes.end() ? nullptr : &found->second,
+                      record.envelope_revision, record.envelope_digest, verdict);
     }
-
     VerifyResult verified;
     verified.verdict = verdict;
     // The record is reported as recorded. A record written before the digest was projected onto
@@ -1252,10 +1344,7 @@ Result<std::vector<HistoryEntry>> ServiceImpl::history(const std::string& envelo
           item.envelope_id = entry.usage->envelope_id;
           item.revision = entry.usage->envelope_revision;
           item.digest = entry.usage->payload_digest;
-          item.detail = std::string(to_string(entry.usage->kind)) + " " +
-                        (entry.usage->delta < 0 ? "-" : "+") +
-                        format_quantity(static_cast<Nanounits>(entry.usage->delta < 0 ? -entry.usage->delta
-                                                                                       : entry.usage->delta));
+          item.detail = std::string(to_string(entry.usage->kind)) + " " + signed_quantity(entry.usage->delta);
           item.at = entry.usage->recorded_at;
           break;
         case JournalEntryKind::Decision:
@@ -1387,6 +1476,14 @@ EvaluationResult ServiceImpl::run_evaluation(const StoreState& state, const Enve
   context.committed_envelope_id = envelope.id;
   CommittedMap storage;
   context.committed = committed_for(state, envelope.id, storage);
+  if (facility != nullptr && facility->id != envelope.id) {
+    // The facility envelope is judged by what is recorded against it, not against the principal.
+    CommittedMap facility_storage;
+    if (committed_for(state, facility->id, facility_storage) != nullptr) {
+      storage.insert(facility_storage.begin(), facility_storage.end());
+      context.committed = &storage;
+    }
+  }
   context.envelope_is_current = is_current;
   context.envelope_stored_sequence = stored_sequence;
   context.decision_sequence = decision_sequence;

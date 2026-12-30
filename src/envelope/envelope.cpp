@@ -8,12 +8,6 @@
 namespace resource_envelope {
 namespace {
 
-bool scope_order(const EnvelopeScope& a, const EnvelopeScope& b) noexcept {
-  if (a.kind != b.kind) return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
-  if (a.identity.id != b.identity.id) return a.identity.id < b.identity.id;
-  return a.identity.generation < b.identity.generation;
-}
-
 // Constraint comparison. A tighter limit, a larger reservation and a stricter
 // alignment are each strictly more restrictive; an absent limit is the least
 // restrictive value, which is why "unknown bound" can never silently dominate a
@@ -36,6 +30,11 @@ int compare_quantum_tightness(Nanounits left, Nanounits right) noexcept {
 
 // Negative means the left constraint is tighter or equal.
 int compare_spec_tightness(const DimensionSpec& left, const DimensionSpec& right) {
+  // Two declared classes that differ cannot both be met, whatever else the two say.
+  if (!left.compatibility_class.empty() && !right.compatibility_class.empty() &&
+      left.compatibility_class != right.compatibility_class) {
+    return 2;
+  }
   int result = compare_optional_tightness(left.hard_limit, right.hard_limit);
   if (result != 0) return result;
   if (left.reserved != right.reserved) return left.reserved > right.reserved ? -1 : 1;
@@ -163,7 +162,13 @@ Result<MergeResult> merge_envelopes(const Envelope& left, const Envelope& right,
   // spellings of one composition, the arguments are canonicalised first: they are ordered by
   // envelope identifier, then revision, then record digest, which is a strict total order over
   // distinct envelopes. Both spellings then compute exactly one result.
-  const bool left_first = left.id != right.id
+  //
+  // A facility envelope is always the base: the composite constrains the tenant or the service,
+  // so it carries their scope and not the scope of the facility.
+  const bool left_facility = left.scope.kind == EnvelopeScopeKind::Facility;
+  const bool right_facility = right.scope.kind == EnvelopeScopeKind::Facility;
+  const bool left_first = left_facility != right_facility ? left_facility
+                          : left.id != right.id
                               ? left.id < right.id
                               : (left.revision != right.revision
                                      ? left.revision < right.revision
@@ -182,8 +187,8 @@ Result<MergeResult> merge_envelopes(const Envelope& left, const Envelope& right,
   for (const DimensionSpec& spec : overlay.dimensions) {
     if (base.find(spec.kind) != nullptr) shared.push_back(spec.kind);
   }
-  std::sort(shared.begin(), shared.end(), [](DimensionKind left, DimensionKind right) {
-    return static_cast<std::uint8_t>(left) < static_cast<std::uint8_t>(right);
+  std::sort(shared.begin(), shared.end(), [](DimensionKind first, DimensionKind second) {
+    return static_cast<std::uint8_t>(first) < static_cast<std::uint8_t>(second);
   });
 
   if (policy == MergePolicy::Strict && !shared.empty()) {
@@ -267,8 +272,10 @@ Result<MergeResult> merge_envelopes(const Envelope& left, const Envelope& right,
   }
   for (const DimensionKind kind : shared) {
     DimensionSpec* target = merged.find(kind);
-    if (target == nullptr) continue;
-    *target = tighter_spec(*base.find(kind), *overlay.find(kind));
+    const DimensionSpec* base_spec = base.find(kind);
+    const DimensionSpec* overlay_spec = overlay.find(kind);
+    if (target == nullptr || base_spec == nullptr || overlay_spec == nullptr) continue;
+    *target = tighter_spec(*base_spec, *overlay_spec);
   }
 
   // The identity of a composite is derived from the exact sources and the policy,
@@ -279,9 +286,9 @@ Result<MergeResult> merge_envelopes(const Envelope& left, const Envelope& right,
   const EnvelopeRef base_ref{base.id, base.revision, record_digest(base)};
   const EnvelopeRef overlay_ref{overlay.id, overlay.revision, record_digest(overlay)};
   std::vector<EnvelopeRef> sources{base_ref, overlay_ref};
-  std::sort(sources.begin(), sources.end(), [](const EnvelopeRef& left, const EnvelopeRef& right) {
-    if (left.envelope_id != right.envelope_id) return left.envelope_id < right.envelope_id;
-    return left.revision < right.revision;
+  std::sort(sources.begin(), sources.end(), [](const EnvelopeRef& first, const EnvelopeRef& second) {
+    if (first.envelope_id != second.envelope_id) return first.envelope_id < second.envelope_id;
+    return first.revision < second.revision;
   });
   for (const EnvelopeRef& reference : sources) encode_envelope_ref(fingerprint, reference);
   merged.merged_from = sources;

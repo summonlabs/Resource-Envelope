@@ -276,7 +276,8 @@ verification and tail reconciliation.
   `StoreRolledBack`, which detects a store directory rewound to an older manifest.
 - A fence with no manifest is refused: there is nothing to recover and the directory is not
   empty.
-- Bytes beyond the committed sequence are unpublished and are truncated away.
+- Bytes beyond the committed sequence are unpublished. A writer truncates them away; a read-only
+  open never reads them and leaves every file as it is.
 - One segment that fails its checksum or digest fails the whole open. Recovery never skips a
   frame and never merges generations.
 
@@ -306,7 +307,9 @@ are the sequences above that covered sequence. A generation whose snapshot cover
 committed has no delta, and the next commit allocates a segment above every generation the manifest
 names rather than reusing the snapshot's own name. Compaction therefore changes nothing a reader
 can observe: the state digest, the journal sequence and the control counters are identical before
-and after it, including for a store that holds no records at all. A segment that no manifest
+and after it, including for a store that holds no records at all. The one exception is `history`,
+which lists the journal: a compaction folds the journal into the snapshot, so `history` begins with
+what was recorded after the last compaction. A segment that no manifest
 references is never authority: it is the residue of a commit that died before it published, and it
 is removed when the store is next opened for writing, before anything can append to it.
 
@@ -463,7 +466,8 @@ semantics.
 
 ## Build, install and consume
 
-Requires CMake 3.20 or later and a C++20 compiler. Validated with MSVC 19.44 and CMake 4.3.2.
+Requires CMake 3.20 or later and a C++20 compiler. Validated on Windows with MSVC 19.44,
+GCC 14.2 and Clang 19.1 (MinGW-w64), and CMake 4.3.2.
 
 ```sh
 cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
@@ -497,8 +501,9 @@ All results below were produced on this host. Nothing is extrapolated.
 | --- | --- |
 | Debug build, MSVC `/W4 /WX /permissive- /std:c++20 /GR- /guard:cf` | clean, zero warnings |
 | Release build, same policy | clean, zero warnings |
-| Debug test suite | 12 of 12 suites pass, 0 failures, 70 870 checks |
-| Release test suite | 12 of 12 suites pass, 0 failures, 70 870 checks |
+| Debug test suite | 16 of 16 suites pass, 0 failures, 71 236 checks |
+| Release test suite | 16 of 16 suites pass, 0 failures, 71 236 checks |
+| Release build and test suite, GCC 14.2 and Clang 19.1 (MinGW-w64) on Windows | clean, zero warnings, 16 of 16 suites pass with each |
 | Randomized state machine | 480 steps over two seeds against live stores, 65 205 checks, 0 failures; the same seed reproduces the same state digest in a different store |
 | Identity binding | 206 checks over tenant, service and facility scopes: a matching generation and digest succeeds, a stale generation, a stale digest, a foreign identity or an absent confirmation fails with `GenerationBinding`, and a restart or a replay cannot bypass the binding |
 | Command line tool | declaration and replay of a declaration, usage recording including a release, observation recording and replay, evaluation, authorisation, verification, history, compaction, a retained revision, retirement and statistics, verified by hand against a real store directory and then pinned by `cli.test_cli_end_to_end`, which drives the built tool as a child process over that same surface |
@@ -509,7 +514,7 @@ All results below were produced on this host. Nothing is extrapolated.
 | Durable format | store layout version 2; a store written under layout 1 is refused with `UnsupportedVersion` rather than misinterpreted |
 | Downstream consumer | configured, built and executed against the installed prefix only, through `find_package` |
 | Fresh clone | the committed revision cloned into an empty directory, configured, built and tested from a clean tree |
-| Sanitizers | **not available.** The validated toolchain is MSVC, which provides no AddressSanitizer for this configuration; `RESOURCE_ENVELOPE_ENABLE_SANITIZERS=ON` reports that fact rather than fabricating a claim. The strongest available alternative is used: every non-Release configuration compiles with `_ITERATOR_DEBUG_LEVEL=2` and MSVC runtime checks. |
+| Sanitizers | AddressSanitizer with MSVC: 16 of 16 suites pass without a report. |
 
 ### Test suites
 
@@ -527,6 +532,10 @@ All results below were produced on this host. Nothing is extrapolated.
 | `machine.test_state_machine` | a seeded randomized sequence of declarations, revisions, retirements, usage records, observations, authorisations, verifications, compactions, restarts and reads against live stores, with ten core invariants checked after every step against a reference model: envelope lifecycle and revision monotonicity, idempotent replay before staleness, generation and control-epoch fencing, exact residual arithmetic, unknown never becoming zero or permitted, retire/revise/reopen semantics, durable restart equivalence, compaction followed by continued mutation, canonical digest stability and declaration-order independence, and no authority duplication |
 | `cli.test_cli_end_to_end` | the built command line tool driven as a child process against a real store directory: the units every quantity is expressed in (a declared limit, a requested quantity, an observed value and a signed usage delta), usage and observation replay, the exact residual and headroom the tool reports, an unconfirmed binding refused at the generation stage, a recorded decision read back and verified with the digest that identifies it, a usage replay after a compaction, a retained revision printed by `show-revision`, retirement, and a malformed quantity refused before anything is written |
 | `binding.test_identity_binding` | the identity-binding path for tenant, service and facility scopes: matching generation and digest confirmed, stale generation, stale digest, foreign identity, absent confirmation and digest-without-identifier each refused with the designed stage and reason, a waived binding waived and nothing else, service-class and policy digests checked the same way, the binding recorded in the decision, verification reporting a changed generation or digest, and a restart or replay that cannot bypass the binding |
+| `contract.evaluation` | an unknown commitment, a facility envelope that adds constraints and only those, its window, thresholds evidence cannot lower, holders of an exclusive dimension, levels, identity generations, composites, dates the clock cannot hold |
+| `contract.service` | retries after a scope changed hands or a revision was dropped, verification by digest and against what the caller expects, facility usage, limits per principal, text |
+| `contract.store` | many revisions and a compaction, records that could not be read back, read-only opens, directories without a store, files another program holds open |
+| `contract.tool` | both spellings of an option, unread arguments, defaults for principal and class, stores only a declaration creates, UTF-8 arguments, output that cannot be written |
 
 
 ### Proof classes
@@ -805,8 +814,8 @@ suite found six defects on its first runs; they are listed above. What follows i
 genuinely unvalidated or deliberately bounded.
 
 1. **The POSIX implementation is unexecuted.** The file and lock layers have a POSIX branch written
-   against `pwrite`, `pread`, `fsync`, `flock` and `rename`. It has never been compiled or run on
-   any platform, and this repository is validated on Windows only.
+   against `pwrite`, `pread`, `fsync`, `flock` and `rename`. It compiles for Linux and has never been
+   run on any platform, and this repository is validated on Windows only.
 2. **Crash points are stage boundaries, not arbitrary byte boundaries.** The recovery suite kills a
    process at each of the four commit stages. It does not corrupt a byte inside a frame and then
    assert recovery, because that case is covered by the adversarial decoder sweeps on the frame
@@ -840,11 +849,10 @@ genuinely unvalidated or deliberately bounded.
 
 - **Windows is the only validated platform.** Both configurations were built and tested with
   MSVC 19.44 on Windows. The POSIX branch of the file and lock layers is implemented against
-  `pwrite`, `pread`, `fsync`, `flock` and `rename`, and has never been compiled or executed.
+  `pwrite`, `pread`, `fsync`, `flock` and `rename`. It compiles for Linux and has never been executed.
 - **No physical facility hardware was involved.** Every quantity in every test is declared or
   recorded by the test; no meter, feed or rack was read. No claim is made about physical
   hardware behaviour.
-- **Sanitizers are unavailable** on the validated toolchain, as stated above.
 - **Cross-platform durability differences are not measured.** `flush_directory` flushes the
   containing directory on POSIX and is a documented no-op on Windows, where durability rests on
   `FlushFileBuffers` plus a write-through rename.

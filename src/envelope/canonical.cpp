@@ -107,8 +107,11 @@ void encode_dimension_spec(ByteWriter& writer, const DimensionSpec& spec) {
   writer.u64(spec.quantum);
   writer.text(spec.compatibility_class);
   writer.u8(static_cast<std::uint8_t>(spec.indexing));
-  writer.bool_value(spec.committed.has_value());
-  if (spec.committed.has_value()) {
+  // The form has no room for a commitment that is declared but unknown, and an absent one says
+  // the same: written as a number it would be read back as a measured one.
+  const bool committed_known = spec.committed.has_value() && spec.committed->known();
+  writer.bool_value(committed_known);
+  if (committed_known) {
     writer.u64(spec.committed->value);
     writer.i64(spec.committed->observed_at);
     writer.text(spec.committed->source);
@@ -344,7 +347,9 @@ Bytes canonical_evidence_set(const EvidenceSet& set) {
   std::vector<Bytes> items;
   items.reserve(set.items.size());
   for (const Evidence& item : set.items) items.push_back(canonical_evidence(item));
-  std::sort(items.begin(), items.end());
+  std::sort(items.begin(), items.end(), [](const Bytes& first, const Bytes& second) {
+    return std::lexicographical_compare(first.begin(), first.end(), second.begin(), second.end());
+  });
   ByteWriter writer;
   writer.u32(static_cast<std::uint32_t>(items.size()));
   for (const Bytes& item : items) writer.blob(item);

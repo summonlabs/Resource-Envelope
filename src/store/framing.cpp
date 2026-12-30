@@ -8,11 +8,6 @@
 namespace resource_envelope {
 namespace {
 
-// Magic values are fixed literals, so a foreign or truncated file is rejected on its
-// first eight bytes instead of being parsed as a damaged store.
-constexpr std::array<std::uint8_t, 8> kFrameMagic = {'R', 'E', 'N', 'V', 'F', 'R', 'M', '1'};
-constexpr std::array<std::uint8_t, 8> kSegmentMagic = {'R', 'E', 'N', 'V', 'S', 'E', 'G', '1'};
-
 constexpr std::array<std::uint32_t, 256> build_crc32_table() noexcept {
   // The reflected IEEE 802.3 polynomial, built once at compile time so that no run-time
   // initialisation order can affect the checksum.

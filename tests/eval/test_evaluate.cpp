@@ -1,5 +1,7 @@
 #include "support/testing.hpp"
 
+#include <algorithm>
+
 #include "resource_envelope/service.hpp"
 #include "resource_envelope/canonical.hpp"
 

@@ -184,11 +184,10 @@ bool parse_timestamp(std::string_view text, Timestamp& out) noexcept {
   if (days < 0 || days > kMaxDays) return false;
   const std::int64_t seconds = days * kSecondsPerDay + hour * 3600 + minute * 60 + second - offset_seconds;
   if (seconds < 0) return false;
-  // The model is bounded by the 64-bit nanosecond representation, and the civil range
-  // is bounded above, so the product below cannot overflow for any accepted date.
-  const Timestamp result = seconds * kNanosPerSecond + nanos;
-  if (result > kTimestampMax) return false;
-  out = result;
+  // The civil range reaches further than the 64-bit nanosecond representation, which ends in
+  // the year 2262. A later date is refused: the product would wrap into another century.
+  if (seconds > (kTimestampMax - nanos) / kNanosPerSecond) return false;
+  out = seconds * kNanosPerSecond + nanos;
   return true;
 }
 

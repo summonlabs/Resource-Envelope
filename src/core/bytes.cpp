@@ -5,10 +5,6 @@
 namespace resource_envelope {
 namespace {
 
-constexpr std::size_t kBlobLengthBytes = 4;
-// A blob or text field may not describe more bytes than the decoder was handed.
-constexpr std::size_t kMaxBlobBytes = 0xFFFFFFFFUL;
-
 void append_u16(Bytes& out, std::uint16_t value) {
   out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
   out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));

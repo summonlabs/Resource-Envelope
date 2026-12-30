@@ -43,6 +43,20 @@ foreach(source ${RESOURCE_ENVELOPE_TEST_SOURCES})
   set_tests_properties(${group}.${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endforeach()
 
+# One program for each promise of the README.
+foreach(subject IN ITEMS evaluation service store tool)
+  set(target "test_contract_${subject}")
+  add_executable(${target} contract/test_contract_${subject}.cpp)
+  target_link_libraries(${target} PRIVATE resource_envelope_testkit)
+  resource_envelope_apply_warnings(${target})
+  add_test(NAME contract.${subject} COMMAND ${target})
+  set_tests_properties(contract.${subject} PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endforeach()
+if(TARGET test_contract_tool)
+  target_compile_definitions(test_contract_tool PRIVATE RE_CLI_PATH="$<TARGET_FILE:resource-envelope>")
+  add_dependencies(test_contract_tool resource-envelope)
+endif()
+
 # The command line suite drives the built tool as a child process, so it is told where that tool
 # is. The path is a generator expression, so it always names the tool from the same build tree.
 target_compile_definitions(re_test_cli_test_cli_end_to_end
